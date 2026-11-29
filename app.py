@@ -65,7 +65,8 @@ if not (os.path.isdir("dataset_mini") and os.listdir("dataset_mini")) and not os
     except Exception as e:
         st.error(f"Gagal menyiapkan dataset otomatis: {e}")
 else:
-    ensure_data() if not os.path.isdir("speech_commands_v0.02") else None
+    if not os.path.isdir("speech_commands_v0.02"):
+        ensure_data()
 
 
 # ---------------------------------------------------------------- audio I/O
@@ -212,7 +213,10 @@ with t1:
         if up:
             try:
                 _, info = read_wav(up.getvalue()); st.json(info)
-                st.warning("Sampling rate akan di-resample ke 16 kHz.") if info["sr_asli"] != SR else st.success("Format sesuai.")
+                if info["sr_asli"] != SR:
+                    st.warning("Sampling rate akan di-resample ke 16 kHz.")
+                else:
+                    st.success("Format sesuai.")
             except Exception as e:
                 st.error(f"File tidak valid: {e}")
 
@@ -236,112 +240,4 @@ with t2:
     st.audio(xn, sample_rate=SR)
 
 # ---- 3 Latih
-def build_model():
-    return make_pipeline(StandardScaler(), SVC(kernel=kernel, C=C, gamma=gamma, probability=True))
-
-
-with t3:
-    if st.button("Latih model", type="primary"):
-        Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=test_size, stratify=y, random_state=42)
-        with st.spinner("Ekstraksi fitur & training..."):
-            F, L = feats(Xtr), ytr
-            if multi:
-                for s in (20, 10, 5):
-                    F = np.vstack([F, feats(Xtr, s, NOISES[0], 100 + s)]); L = np.concatenate([L, ytr])
-            model = build_model().fit(F, L)
-            acc = accuracy_score(yte, model.predict(feats(Xte)))
-        st.session_state.update(model=model, Xte=Xte, yte=yte, classes=sorted(set(y)),
-                                cfg=dict(kernel=kernel, C=C, gamma=gamma, multi=multi, n=len(X)))
-        log_hist(aksi="latih", detail=f"{kernel}, C={C}, gamma={gamma}, multi={multi}", akurasi=round(acc, 4))
-    if "model" in st.session_state:
-        m, Xte, yte = st.session_state.model, st.session_state.Xte, st.session_state.yte
-        pr = m.predict(feats(Xte))
-        st.metric("Akurasi uji (bersih)", f"{accuracy_score(yte, pr):.3f}")
-        st.dataframe(pd.DataFrame(classification_report(yte, pr, output_dict=True)).T.round(3))
-    st.subheader("Perbandingan model/parameter (data bersih)")
-    if st.button("Jalankan perbandingan kernel x C"):
-        Xtr, Xte2, ytr, yte2 = train_test_split(X, y, test_size=test_size, stratify=y, random_state=42)
-        Ftr, Fte = feats(Xtr), feats(Xte2)
-        rows = [{"kernel": k, "C": c, "akurasi": accuracy_score(yte2, make_pipeline(StandardScaler(), SVC(kernel=k, C=c)).fit(Ftr, ytr).predict(Fte))}
-                for k in ("linear", "rbf", "poly") for c in (1, 10, 100)]
-        df = pd.DataFrame(rows); st.session_state["cmp"] = df
-    if "cmp" in st.session_state:
-        st.dataframe(st.session_state["cmp"].pivot(index="kernel", columns="C", values="akurasi").round(3))
-
-# ---- 4 Prediksi
-with t4:
-    if "model" not in st.session_state:
-        st.info("Latih model terlebih dahulu.")
-    else:
-        up = st.file_uploader("Unggah WAV", type=["wav"], key="pred")
-        pk, ps = st.columns(2)
-        pkind = pk.selectbox("Noise tambahan", ["Tidak ada"] + NOISES)
-        psnr = ps.slider("SNR (dB)", -10, 30, 10, key="psnr")
-        if up:
-            x, info = read_wav(up.getvalue()); src = up.name
-        else:
-            j = st.slider("Atau pilih klip uji", 0, len(st.session_state.Xte) - 1, 0)
-            x, src = st.session_state.Xte[j], f"uji[{j}] ({st.session_state.yte[j]})"
-        if pkind != "Tidak ada":
-            x = add_noise(x, psnr, pkind)
-        st.pyplot(plot_signal(x, src)); st.audio(x, sample_rate=SR)
-        pr = st.session_state.model.predict_proba(feat(x).reshape(1, -1))[0]
-        cl = st.session_state.model.classes_
-        st.success(f"Prediksi: **{cl[pr.argmax()]}** (p = {pr.max():.2f})")
-        st.bar_chart(pd.Series(pr, index=cl))
-        if st.button("Simpan ke histori"):
-            log_hist(aksi="prediksi", detail=f"{src}, {pkind}, SNR={psnr}", akurasi=cl[pr.argmax()])
-
-# ---- 5 Robustness
-with t5:
-    if "model" not in st.session_state:
-        st.info("Latih model terlebih dahulu.")
-    else:
-        sel = st.multiselect("Jenis noise", NOISES, NOISES)
-        snrs = st.multiselect("Level SNR (dB)", [30, 20, 10, 5, 0, -5, -10], [30, 20, 10, 5, 0, -5])
-        if st.button("Evaluasi robustness", type="primary"):
-            m, Xte, yte = st.session_state.model, st.session_state.Xte, st.session_state.yte
-            res, cms = [], {}
-            for k in sel:
-                for s in sorted(snrs, reverse=True):
-                    p = m.predict(feats(Xte, s, k, 7))
-                    res.append({"noise": k, "SNR": s, "akurasi": accuracy_score(yte, p)})
-                    cms[(k, s)] = confusion_matrix(yte, p, labels=m.classes_)
-            st.session_state.rob, st.session_state.cms = pd.DataFrame(res), cms
-            log_hist(aksi="robustness", detail=f"{len(sel)} noise x {len(snrs)} SNR", akurasi=round(pd.DataFrame(res).akurasi.mean(), 4))
-        if "rob" in st.session_state:
-            df = st.session_state.rob
-            fig, ax = plt.subplots(figsize=(8, 4))
-            for k, g in df.groupby("noise"):
-                ax.plot(g.SNR, g.akurasi, marker="o", label=k)
-            ax.set_xlabel("SNR (dB)"); ax.set_ylabel("Akurasi"); ax.grid(alpha=.3); ax.legend(); ax.set_title("Akurasi vs SNR")
-            st.pyplot(fig)
-            st.dataframe(df.pivot(index="SNR", columns="noise", values="akurasi").sort_index(ascending=False).round(3))
-            ck, cs = st.columns(2)
-            kk = ck.selectbox("Confusion matrix: noise", sorted(df.noise.unique()))
-            ss = cs.selectbox("SNR", sorted(df.SNR.unique(), reverse=True))
-            cm = st.session_state.cms[(kk, ss)]; cl = st.session_state.model.classes_
-            fig, ax = plt.subplots(figsize=(6, 5)); ax.imshow(cm, cmap="Blues")
-            ax.set_xticks(range(len(cl)), cl, rotation=45); ax.set_yticks(range(len(cl)), cl)
-            for a in range(len(cl)):
-                for b in range(len(cl)): ax.text(b, a, cm[a, b], ha="center", va="center", fontsize=7)
-            ax.set_xlabel("Prediksi"); ax.set_ylabel("Aktual"); st.pyplot(fig)
-
-# ---- 6 Histori & laporan
-with t6:
-    h = pd.DataFrame(st.session_state.get("hist", []))
-    st.dataframe(h) if len(h) else st.info("Belum ada histori.")
-    cfg = st.session_state.get("cfg")
-    if cfg:
-        rep = ["# Laporan Robustness Pengenal Kata", f"Tanggal: {datetime.datetime.now():%Y-%m-%d %H:%M}",
-               f"\n## Konfigurasi\n{cfg}\nKelas: {', '.join(st.session_state.classes)}",
-               "\n## Metode\nSampling 16 kHz; pre-emphasis; framing + Hamming; FFT; filterbank mel (26); log; DCT-II -> 13 MFCC; "
-               "fitur = mean+std per koefisien (26 dim); SVM; noise dengan SNR = 10 log10(Ps/Pn)."]
-        if "cmp" in st.session_state:
-            rep.append("\n## Perbandingan kernel x C\n" + st.session_state["cmp"].to_markdown(index=False))
-        if "rob" in st.session_state:
-            rep.append("\n## Akurasi vs SNR\n" + st.session_state.rob.pivot(index="SNR", columns="noise", values="akurasi").round(3).to_markdown())
-        rep.append("\n## Catatan\nPrototipe indikatif, bukan sertifikasi alat. Hasil bergantung pada subset kelas dan jumlah data.")
-        st.download_button("Unduh laporan (.md)", "\n".join(rep), "laporan.md")
-    if len(h):
-        st.download_button("Unduh histori (.csv)", h.to_csv(index=False), "histori.csv")
+def
