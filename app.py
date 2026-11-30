@@ -4,7 +4,7 @@ Matematika 3 - D4 Teknik Elektronika
 Pipeline: WAV -> validasi/sampling -> preprocessing -> MFCC (FFT, filterbank mel, DCT) -> SVM -> evaluasi vs SNR
 Jalankan: streamlit run app.py
 """
-import io, glob, os, datetime
+import io, glob, os, re, datetime
 from math import gcd
 import numpy as np
 import pandas as pd
@@ -70,8 +70,8 @@ else:
 
 
 # ---------------------------------------------------------------- audio I/O
-def read_wav(src):
-    """Baca WAV (path/bytes), validasi format, ubah ke mono float 16 kHz, panjang 1 s."""
+def _decode(src):
+    """Baca WAV (path/bytes), validasi format, ubah ke mono float 16 kHz (tanpa dipotong)."""
     sr, x = wavfile.read(io.BytesIO(src) if isinstance(src, (bytes, bytearray)) else src)
     info = {"sr_asli": sr, "kanal": 1 if x.ndim == 1 else x.shape[1], "dtype": str(x.dtype),
             "durasi_s": round(len(x) / sr, 3)}
@@ -83,9 +83,46 @@ def read_wav(src):
     if sr != SR:
         g = gcd(int(sr), SR)
         x = resample_poly(x, SR // g, int(sr) // g)
-    x = x[:N] if len(x) >= N else np.pad(x, (0, N - len(x)))
+    return x, info
+
+
+def crop_1s(x, mode="1 detik pertama"):
+    """Jadikan tepat 1 detik: pad jika pendek; jika panjang ambil jendela terkeras atau awal. Lalu normalisasi."""
+    if len(x) < N:
+        x = np.pad(x, (0, N - len(x)))
+    elif len(x) > N:
+        if mode.startswith("1 detik paling keras"):
+            c = np.concatenate([[0.0], np.cumsum(x ** 2)])
+            st0 = int(np.argmax(c[N:] - c[:-N]))  # energi tiap jendela 1 s
+            x = x[st0:st0 + N]
+        else:
+            x = x[:N]
     m = np.max(np.abs(x))
-    return (x / m if m > 0 else x), info
+    return x / m if m > 0 else x
+
+
+def read_wav(src):
+    """Baca WAV -> mono float 16 kHz, tepat 1 detik (potong/pad), ternormalisasi."""
+    x, info = _decode(src)
+    return crop_1s(x, "1 detik pertama"), info
+
+
+def guess_label(name, known):
+    m = re.match(r"[A-Za-z]+", os.path.basename(name))
+    w = m.group(0).lower() if m else ""
+    return w if w in known else ""
+
+
+@st.cache_data(show_spinner=False)
+def load_own(items, mode):
+    out = []
+    for name, b in items:
+        try:
+            x, info = _decode(b)
+            out.append({"nama": name, "x": crop_1s(x, mode), "durasi_s": info["durasi_s"], "sr_asli": info["sr_asli"]})
+        except Exception as e:
+            out.append({"nama": name, "error": str(e)})
+    return out
 
 
 @st.cache_data(show_spinner="Membaca dataset...")
@@ -189,6 +226,11 @@ with st.sidebar:
     default = [c for c in ["yes", "no", "up", "down", "left", "right", "on", "off", "stop", "go"] if c in avail]
     classes = st.multiselect("Kelas kata", avail, default)
     per_class = st.slider("Maks. klip per kelas", 20, 500, 100, 10)
+    st.header("Sampel sendiri")
+    own_files = st.file_uploader("Unggah WAV untuk diuji (boleh banyak)", type=["wav"], accept_multiple_files=True, key="own",
+                                 help="Sampel dipakai di tab Sinyal, Latih, Prediksi, dan Robustness.")
+    crop_mode = st.radio("Jika file lebih dari 1 detik", ["1 detik paling keras", "1 detik pertama"],
+                         help="Model dilatih dengan klip 1 detik. Pilih bagian yang diambil dari file panjang.")
     st.header("Model SVM")
     kernel = st.selectbox("Kernel", ["rbf", "linear", "poly"])
     C = st.select_slider("C", [0.1, 1, 10, 100], 10)
@@ -200,6 +242,10 @@ with st.sidebar:
 t1, t2, t3, t4, t5, t6 = st.tabs(["1 Data", "2 Sinyal & Fitur", "3 Latih Model", "4 Prediksi",
                                   "5 Robustness vs SNR", "6 Histori & Laporan"])
 
+own_raw = load_own(tuple((f.name, f.getvalue()) for f in own_files), crop_mode) if own_files else []
+own_ok = [r for r in own_raw if "x" in r]
+own_labels = [guess_label(r["nama"], avail) for r in own_ok]
+
 # ---- 1 Data
 with t1:
     if not classes:
@@ -209,6 +255,18 @@ with t1:
         X, y, bad = load_dataset(root, tuple(classes), per_class)
         st.success(f"{len(X)} klip dimuat, {len(classes)} kelas, {bad} file gagal dibaca. Semua dinormalisasi ke 16 kHz mono, 1 detik.")
         st.bar_chart(pd.Series(y).value_counts())
+        if own_raw:
+            st.subheader("Sampel unggahan saya")
+            st.caption("Isi kolom label (nama kata) bila ingin akurasinya dihitung; kosongkan jika tidak diketahui.")
+            for r in own_raw:
+                if "error" in r:
+                    st.error(f"{r['nama']}: {r['error']}")
+            if own_ok:
+                dfo = pd.DataFrame({"nama": [r["nama"] for r in own_ok], "durasi_asli_s": [r["durasi_s"] for r in own_ok],
+                                    "sr_asli": [r["sr_asli"] for r in own_ok], "label": own_labels})
+                edo = st.data_editor(dfo, key="own_ed_" + "|".join(r["nama"] for r in own_ok), hide_index=True,
+                                     disabled=["nama", "durasi_asli_s", "sr_asli"])
+                own_labels = [str(v or "").strip().lower() for v in edo["label"]]
         up = st.file_uploader("Validasi file WAV sendiri", type=["wav"], key="val")
         if up:
             try:
@@ -220,27 +278,37 @@ with t1:
             except Exception as e:
                 st.error(f"File tidak valid: {e}")
 
+OWN = [{"nama": r["nama"], "x": r["x"], "label": l} for r, l in zip(own_ok, own_labels)]
+
 if not classes:
     st.stop()
 
 # ---- 2 Sinyal & fitur
 with t2:
-    c0, c1, c2, c3 = st.columns(4)
-    cls2 = c0.selectbox("Kelas kata", sorted(set(y)))
-    idx2 = np.where(y == cls2)[0]
-    k2 = c1.number_input(f"Klip ke- (1-{len(idx2)})", 1, len(idx2), 1)
-    i = int(idx2[k2 - 1])
+    src2 = st.radio("Sumber sampel", ["Dataset", "Unggahan saya"], horizontal=True, key="src2") if OWN else "Dataset"
+    if src2 == "Unggahan saya":
+        j2 = st.selectbox("File unggahan", range(len(OWN)), format_func=lambda k: OWN[k]["nama"], key="j2")
+        x0, ket = OWN[j2]["x"], f"{OWN[j2]['nama']} (label: {OWN[j2]['label'] or '-'})"
+        c2, c3 = st.columns(2)
+    else:
+        c0, c1, c2, c3 = st.columns(4)
+        cls2 = c0.selectbox("Pilih kelas", sorted(set(y)), key="cls2")
+        idx2 = np.where(y == cls2)[0]
+        k2 = c1.number_input(f"Klip ke- (1-{len(idx2)})", 1, len(idx2), 1)
+        x0, ket = X[int(idx2[k2 - 1])], f"kelas {cls2}"
     kind = c2.selectbox("Jenis noise", NOISES)
     snr = c3.slider("SNR (dB)", -10, 30, 10)
-    xn = add_noise(X[i], snr, kind)
-    st.write(f"Kelas: **{y[i]}**")
+    xn = add_noise(x0, snr, kind)
+    st.write(f"Sampel: **{ket}**")
     ca, cb = st.columns(2)
-    ca.pyplot(plot_signal(X[i], "(bersih)")); cb.pyplot(plot_signal(xn, f"(SNR {snr} dB)"))
+    ca.pyplot(plot_signal(x0, "(bersih)")); cb.pyplot(plot_signal(xn, f"(SNR {snr} dB)"))
     fig, ax = plt.subplots(1, 2, figsize=(12, 3))
-    for a, s, tt in zip(ax, (X[i], xn), ("MFCC bersih", "MFCC noisy")):
-        a.imshow(mfcc(s).T, aspect="auto", origin="lower"); a.set_title(tt)
+    for a, s_, tt in zip(ax, (x0, xn), ("MFCC bersih", "MFCC noisy")):
+        a.imshow(mfcc(s_).T, aspect="auto", origin="lower"); a.set_title(tt)
     st.pyplot(fig)
-    st.audio(xn, sample_rate=SR)
+    col_a, col_b = st.columns(2)
+    col_a.write("Audio bersih"); col_a.audio(x0, sample_rate=SR)
+    col_b.write("Audio ber-noise"); col_b.audio(xn, sample_rate=SR)
 
 # ---- 3 Latih
 def build_model():
@@ -248,8 +316,14 @@ def build_model():
 
 
 with t3:
+    own_lab = [o for o in OWN if o["label"]]
+    own_train = st.checkbox(f"Sertakan {len(own_lab)} sampel unggahan berlabel pada data latih", False,
+                            help="Berguna untuk kelas baru. Sampel yang ikut dilatih sebaiknya tidak dipakai sebagai data uji.") if own_lab else False
     if st.button("Latih model", type="primary"):
         Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=test_size, stratify=y, random_state=42)
+        if own_train:
+            Xtr = np.vstack([Xtr, np.array([o["x"] for o in own_lab])])
+            ytr = np.concatenate([ytr, np.array([o["label"] for o in own_lab])])
         with st.spinner("Ekstraksi fitur & training..."):
             F, L = feats(Xtr), ytr
             if multi:
@@ -257,8 +331,8 @@ with t3:
                     F = np.vstack([F, feats(Xtr, s, NOISES[0], 100 + s)]); L = np.concatenate([L, ytr])
             model = build_model().fit(F, L)
             acc = accuracy_score(yte, model.predict(feats(Xte)))
-        st.session_state.update(model=model, Xte=Xte, yte=yte, classes=sorted(set(y)),
-                                cfg=dict(kernel=kernel, C=C, gamma=gamma, multi=multi, n=len(X)))
+        st.session_state.update(model=model, Xte=Xte, yte=yte, classes=sorted(set(ytr)),
+                                cfg=dict(kernel=kernel, C=C, gamma=gamma, multi=multi, n=len(X), sampel_unggahan_dilatih=int(own_train)))
         log_hist(aksi="latih", detail=f"{kernel}, C={C}, gamma={gamma}, multi={multi}", akurasi=round(acc, 4))
     if "model" in st.session_state:
         m, Xte, yte = st.session_state.model, st.session_state.Xte, st.session_state.yte
@@ -280,24 +354,42 @@ with t4:
     if "model" not in st.session_state:
         st.info("Latih model terlebih dahulu.")
     else:
-        up = st.file_uploader("Unggah WAV", type=["wav"], key="pred")
+        mdl = st.session_state.model
+        cl = mdl.classes_
         pk, ps = st.columns(2)
         pkind = pk.selectbox("Noise tambahan", ["Tidak ada"] + NOISES)
         psnr = ps.slider("SNR (dB)", -10, 30, 10, key="psnr")
-        if up:
-            x, info = read_wav(up.getvalue()); src = up.name
+        src4 = st.radio("Sumber sampel", ["Klip uji dataset"] + (["Unggahan saya"] if OWN else []), horizontal=True, key="src4")
+        if src4 == "Unggahan saya":
+            j4 = st.selectbox("File unggahan", range(len(OWN)), format_func=lambda k: OWN[k]["nama"], key="j4")
+            x, src, true_lab = OWN[j4]["x"], OWN[j4]["nama"], OWN[j4]["label"]
         else:
-            j = st.slider("Atau pilih klip uji", 0, len(st.session_state.Xte) - 1, 0)
-            x, src = st.session_state.Xte[j], f"uji[{j}] ({st.session_state.yte[j]})"
+            j = st.slider("Pilih klip uji", 0, len(st.session_state.Xte) - 1, 0)
+            x, src, true_lab = st.session_state.Xte[j], f"uji[{j}]", str(st.session_state.yte[j])
         if pkind != "Tidak ada":
             x = add_noise(x, psnr, pkind)
         st.pyplot(plot_signal(x, src)); st.audio(x, sample_rate=SR)
-        pr = st.session_state.model.predict_proba(feat(x).reshape(1, -1))[0]
-        cl = st.session_state.model.classes_
-        st.success(f"Prediksi: **{cl[pr.argmax()]}** (p = {pr.max():.2f})")
+        pr = mdl.predict_proba(feat(x).reshape(1, -1))[0]
+        pred = str(cl[pr.argmax()])
+        info_lab = (f" | label asli: {true_lab} " + ("(benar)" if pred == true_lab else "(salah)")) if true_lab else ""
+        st.success(f"Prediksi: **{pred}** (p = {pr.max():.2f}){info_lab}")
         st.bar_chart(pd.Series(pr, index=cl))
         if st.button("Simpan ke histori"):
-            log_hist(aksi="prediksi", detail=f"{src}, {pkind}, SNR={psnr}", akurasi=cl[pr.argmax()])
+            log_hist(aksi="prediksi", detail=f"{src}, {pkind}, SNR={psnr}", akurasi=pred)
+        if OWN:
+            st.subheader("Uji semua sampel unggahan")
+            rows = []
+            for o in OWN:
+                xx = add_noise(o["x"], psnr, pkind) if pkind != "Tidak ada" else o["x"]
+                pp = mdl.predict_proba(feat(xx).reshape(1, -1))[0]
+                pl = str(cl[pp.argmax()])
+                rows.append({"file": o["nama"], "label": o["label"] or "-", "prediksi": pl, "prob": round(float(pp.max()), 2),
+                             "benar": ("ya" if pl == o["label"] else "tidak") if o["label"] else "-"})
+            dfp = pd.DataFrame(rows)
+            st.dataframe(dfp)
+            lab = dfp[dfp["label"] != "-"]
+            if len(lab):
+                st.metric("Akurasi sampel unggahan berlabel", f"{(lab['prediksi'] == lab['label']).mean():.2f}")
 
 # ---- 5 Robustness
 with t5:
@@ -306,18 +398,31 @@ with t5:
     else:
         sel = st.multiselect("Jenis noise", NOISES, NOISES)
         snrs = st.multiselect("Level SNR (dB)", [30, 20, 10, 5, 0, -5, -10], [30, 20, 10, 5, 0, -5])
+        own_lab5 = [o for o in OWN if o["label"]]
+        mode5 = st.radio("Data evaluasi", ["Dataset uji"] + (["Sampel unggahan berlabel", "Gabungan"] if own_lab5 else []),
+                         horizontal=True, key="mode5")
         if st.button("Evaluasi robustness", type="primary"):
             m, Xte, yte = st.session_state.model, st.session_state.Xte, st.session_state.yte
+            Xo = np.array([o["x"] for o in own_lab5]) if own_lab5 else np.zeros((0, N))
+            yo = np.array([o["label"] for o in own_lab5])
+            if mode5 == "Sampel unggahan berlabel":
+                Xev, yev = Xo, yo
+            elif mode5 == "Gabungan":
+                Xev, yev = np.vstack([Xte, Xo]), np.concatenate([yte, yo])
+            else:
+                Xev, yev = Xte, yte
             res, cms = [], {}
             for k in sel:
                 for s in sorted(snrs, reverse=True):
-                    p = m.predict(feats(Xte, s, k, 7))
-                    res.append({"noise": k, "SNR": s, "akurasi": accuracy_score(yte, p)})
-                    cms[(k, s)] = confusion_matrix(yte, p, labels=m.classes_)
+                    p = m.predict(feats(Xev, s, k, 7))
+                    res.append({"noise": k, "SNR": s, "akurasi": accuracy_score(yev, p)})
+                    cms[(k, s)] = confusion_matrix(yev, p, labels=m.classes_)
             st.session_state.rob, st.session_state.cms = pd.DataFrame(res), cms
+            st.session_state.rob_info = f"{mode5} (n = {len(yev)} sampel)"
             log_hist(aksi="robustness", detail=f"{len(sel)} noise x {len(snrs)} SNR", akurasi=round(pd.DataFrame(res).akurasi.mean(), 4))
         if "rob" in st.session_state:
             df = st.session_state.rob
+            st.caption(f"Data evaluasi: {st.session_state.get('rob_info', '')}")
             fig, ax = plt.subplots(figsize=(8, 4))
             for k, g in df.groupby("noise"):
                 ax.plot(g.SNR, g.akurasi, marker="o", label=k)
