@@ -225,8 +225,11 @@ if not classes:
 
 # ---- 2 Sinyal & fitur
 with t2:
-    c1, c2, c3 = st.columns(3)
-    i = c1.number_input("Indeks klip", 0, len(X) - 1, 0)
+    c0, c1, c2, c3 = st.columns(4)
+    cls2 = c0.selectbox("Kelas kata", sorted(set(y)))
+    idx2 = np.where(y == cls2)[0]
+    k2 = c1.number_input(f"Klip ke- (1-{len(idx2)})", 1, len(idx2), 1)
+    i = int(idx2[k2 - 1])
     kind = c2.selectbox("Jenis noise", NOISES)
     snr = c3.slider("SNR (dB)", -10, 30, 10)
     xn = add_noise(X[i], snr, kind)
