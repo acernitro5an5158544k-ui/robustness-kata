@@ -16,7 +16,7 @@ from scipy.fft import rfft, rfftfreq, dct
 from sklearn.svm import SVC
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import make_pipeline
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, GridSearchCV
 from sklearn.metrics import accuracy_score, confusion_matrix, classification_report
 
 import zipfile, tarfile, shutil, urllib.request
@@ -24,17 +24,19 @@ os.chdir(os.path.dirname(os.path.abspath(__file__)))  # pastikan path relatif = 
 
 DATA_URL = "http://download.tensorflow.org/data/speech_commands_v0.02.tar.gz"
 DEFAULT_CLASSES = ["yes", "no", "up", "down", "left", "right", "on", "off", "stop", "go"]
+PIPE_VER = "v5"  # naikkan bila preprocessing berubah, agar cache lama tidak terpakai
 
 
 @st.cache_resource(show_spinner=False)
 def ensure_data(url=DATA_URL, per_class=100):
-    """Siapkan folder dataset_mini: pakai yang ada, atau zip, atau unduh otomatis subset dari sumber resmi."""
-    if os.path.isdir("dataset_mini") and os.listdir("dataset_mini"):
-        return "ada"
-    if os.path.exists("dataset_mini.zip"):
+    """Siapkan folder subset: dataset_mini (100/kelas) atau dataset_<n>. Pakai yang ada, zip, atau unduh dari sumber resmi."""
+    out = "dataset_mini" if per_class == 100 else f"dataset_{per_class}"
+    if os.path.isdir(out) and os.listdir(out):
+        return out
+    if per_class == 100 and os.path.exists("dataset_mini.zip"):
         zipfile.ZipFile("dataset_mini.zip").extractall(".")
-        return "zip"
-    tmp, cnt = "dataset_mini_tmp", {c: 0 for c in DEFAULT_CLASSES}
+        return out
+    tmp, cnt = out + "_tmp", {c: 0 for c in DEFAULT_CLASSES}
     shutil.rmtree(tmp, ignore_errors=True)
     with urllib.request.urlopen(url, timeout=60) as r, tarfile.open(fileobj=r, mode="r|gz") as t:
         for m in t:  # streaming: hanya klip yang dibutuhkan yang disimpan
@@ -49,8 +51,8 @@ def ensure_data(url=DATA_URL, per_class=100):
                 cnt[c] += 1
                 if all(v >= per_class for v in cnt.values()):
                     break
-    os.rename(tmp, "dataset_mini")
-    return "unduh"
+    os.rename(tmp, out)
+    return out
 
 
 SR, N = 16000, 16000  # target sampling rate 16 kHz, panjang 1 detik
@@ -131,7 +133,7 @@ def guess_label(name, known):
 
 
 @st.cache_data(show_spinner=False)
-def load_own(items, mode):
+def load_own(items, mode, ver):
     out = []
     for name, b in items:
         try:
@@ -143,7 +145,7 @@ def load_own(items, mode):
 
 
 @st.cache_data(show_spinner="Membaca dataset...")
-def load_dataset(root, classes, per_class):
+def load_dataset(root, classes, per_class, ver):
     X, y, bad = [], [], 0
     for c in classes:
         files = sorted(glob.glob(os.path.join(root, c, "*.wav")))[:per_class]
@@ -152,7 +154,7 @@ def load_dataset(root, classes, per_class):
                 X.append(read_wav(f)[0]); y.append(c)
             except Exception:
                 bad += 1
-    return np.array(X), np.array(y), bad
+    return np.array(X, dtype=np.float32), np.array(y), bad
 
 
 # ---------------------------------------------------------------- noise (model elektronika)
@@ -194,18 +196,22 @@ def mel_fb(n_mels, n_fft, sr):
 FB = mel_fb(26, 512, SR)
 
 
-def mfcc(x, n_mfcc=13):
-    """Pre-emphasis -> framing 25 ms/10 ms -> Hamming -> |FFT|^2 -> mel -> log -> DCT-II."""
+def logmel(x):
+    """Pre-emphasis -> framing 25 ms/10 ms -> Hamming -> |FFT|^2 -> filterbank mel -> log."""
     x = np.append(x[0], x[1:] - 0.97 * x[:-1])
     win, hop = 400, 160
     n_fr = 1 + (len(x) - win) // hop
     fr = np.stack([x[i * hop:i * hop + win] for i in range(n_fr)]) * np.hamming(win)
     P = np.abs(rfft(fr, 512)) ** 2 / 512
-    M = np.log(P @ FB.T + 1e-10)
-    return dct(M, type=2, axis=1, norm="ortho")[:, :n_mfcc]  # (frame, n_mfcc)
+    return np.log(P @ FB.T + 1e-10)  # (frame, 26)
 
 
-FEAT_MODES = ["Lanjutan (segmen waktu + delta)", "Dasar (mean + std)"]
+def mfcc(x, n_mfcc=13):
+    """MFCC = DCT-II dari log-mel."""
+    return dct(logmel(x), type=2, axis=1, norm="ortho")[:, :n_mfcc]  # (frame, n_mfcc)
+
+
+FEAT_MODES = ["Lanjutan (segmen waktu + delta)", "Log-mel (segmen waktu)", "Dasar (mean + std)"]
 
 
 def feat_basic(x, n_mfcc=13):
@@ -223,13 +229,25 @@ def feat_adv(x, n_mfcc=13, n_seg=5):
     return np.concatenate([seg(C), seg(D), C.std(0)])
 
 
+def feat_mel(x, n_seg=6):
+    """Log-mel dirata-rata per segmen waktu (relatif terhadap puncak, kebal gain) + std. 182 dimensi."""
+    M = logmel(x)
+    M = M - M.max()
+    seg = lambda A: np.stack([p.mean(0) for p in np.array_split(A[9:89], n_seg)]).ravel()
+    return np.concatenate([seg(M), M.std(0)])
+
+
 def fmode():
     return st.session_state.get("cfg", {}).get("fitur", MODE)
 
 
 def feat(x, mode=None):
     mode = mode or fmode()
-    return feat_adv(x) if mode.startswith("Lanjutan") else feat_basic(x)
+    if mode.startswith("Lanjutan"):
+        return feat_adv(x)
+    if mode.startswith("Log-mel"):
+        return feat_mel(x)
+    return feat_basic(x)
 
 
 def feats(X, snr=None, kind=NOISES[0], seed=0, mode=None):
@@ -259,13 +277,25 @@ st.caption("MFCC + SVM | evaluasi akurasi terhadap SNR | prototipe indikatif, bu
 
 with st.sidebar:
     st.header("Data")
-    root = st.text_input("Folder Speech Commands", "dataset_mini" if os.path.isdir("dataset_mini") else "speech_commands_v0.02",
+    size = st.selectbox("Klip per kelas (sumber resmi)", [100, 200, 300], key="size",
+                        help="100 = bawaan repo. 200/300 diunduh otomatis sekali (1-4 menit) dan umumnya menaikkan akurasi.")
+    droot = "dataset_mini" if size == 100 else f"dataset_{size}"
+    if size != 100 and not (os.path.isdir(droot) and os.listdir(droot)):
+        try:
+            with st.spinner(f"Mengunduh {size} klip/kelas dari sumber resmi..."):
+                ensure_data(per_class=size)
+        except Exception as e:
+            st.error(f"Gagal mengunduh: {e}")
+            droot = "dataset_mini"
+    if not os.path.isdir(droot):
+        droot = "speech_commands_v0.02"
+    root = st.text_input("Folder Speech Commands", droot,
                          help="Struktur: <folder>/<kelas>/*.wav. Tambahkan rekaman sendiri sebagai folder kelas baru.")
     avail = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)) and not d.startswith("_")) \
         if os.path.isdir(root) else []
     default = [c for c in ["yes", "no", "up", "down", "left", "right", "on", "off", "stop", "go"] if c in avail]
     classes = st.multiselect("Kelas kata", avail, default)
-    per_class = st.slider("Maks. klip per kelas", 20, 500, 100, 10)
+    per_class = st.slider("Maks. klip per kelas", 20, 500, size, 10)
     st.header("Sampel sendiri")
     own_files = st.file_uploader("Unggah WAV untuk diuji (boleh banyak)", type=["wav"], accept_multiple_files=True, key="own",
                                  help="Sampel dipakai di tab Sinyal, Latih, Prediksi, dan Robustness.")
@@ -283,7 +313,7 @@ with st.sidebar:
 t1, t2, t3, t4, t5, t6 = st.tabs(["1 Data", "2 Sinyal & Fitur", "3 Latih Model", "4 Prediksi",
                                   "5 Robustness vs SNR", "6 Histori & Laporan"])
 
-own_raw = load_own(tuple((f.name, f.getvalue()) for f in own_files), crop_mode) if own_files else []
+own_raw = load_own(tuple((f.name, f.getvalue()) for f in own_files), crop_mode, PIPE_VER) if own_files else []
 own_ok = [r for r in own_raw if "x" in r]
 own_labels = [guess_label(r["nama"], avail) for r in own_ok]
 
@@ -293,7 +323,7 @@ with t1:
         st.info("Unduh Speech Commands (tensorflow.org/datasets/catalog/speech_commands), ekstrak, lalu isi folder & kelas di sidebar. "
                 "Cek lisensi (CC-BY 4.0) dan pastikan kelas target tersedia; bila tidak, rekam sendiri dan simpan sebagai folder kelas baru.")
     else:
-        X, y, bad = load_dataset(root, tuple(classes), per_class)
+        X, y, bad = load_dataset(root, tuple(classes), per_class, PIPE_VER)
         st.success(f"{len(X)} klip dimuat, {len(classes)} kelas, {bad} file gagal dibaca. Semua dinormalisasi ke 16 kHz mono, 1 detik.")
         st.bar_chart(pd.Series(y).value_counts())
         if own_raw:
@@ -363,7 +393,7 @@ with t3:
     if st.button("Latih model", type="primary"):
         Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=test_size, stratify=y, random_state=42)
         if own_train:
-            Xtr = np.vstack([Xtr, np.array([o["x"] for o in own_lab])])
+            Xtr = np.vstack([Xtr, np.array([o["x"] for o in own_lab], dtype=np.float32)])
             ytr = np.concatenate([ytr, np.array([o["label"] for o in own_lab])])
         with st.spinner("Ekstraksi fitur & training..."):
             F, L = feats(Xtr, mode=MODE), ytr
@@ -404,6 +434,22 @@ with t3:
         st.session_state["cmpf"] = pd.DataFrame(rows)
     if "cmpf" in st.session_state:
         st.dataframe(st.session_state["cmpf"].set_index("fitur").round(3))
+
+    st.subheader("Cari parameter terbaik (C x gamma, kernel rbf)")
+    if st.button("Cari parameter terbaik"):
+        Xtr, _, ytr, _ = train_test_split(X, y, test_size=test_size, stratify=y, random_state=42)
+        with st.spinner("Grid search 3-fold (bisa 1 menit)..."):
+            gs = GridSearchCV(make_pipeline(StandardScaler(), SVC(kernel="rbf")),
+                              {"svc__C": [1, 10, 100], "svc__gamma": ["scale", 0.001, 0.01]}, cv=3)
+            gs.fit(feats(Xtr, mode=MODE), ytr)
+        g = pd.DataFrame(gs.cv_results_)[["param_svc__C", "param_svc__gamma", "mean_test_score"]]
+        g.columns = ["C", "gamma", "akurasi_cv"]
+        g["C"], g["gamma"] = g["C"].astype(int), g["gamma"].astype(str)
+        st.session_state["grid"] = (g.sort_values("akurasi_cv", ascending=False).reset_index(drop=True), gs.best_params_)
+    if "grid" in st.session_state:
+        gdf, gbest = st.session_state["grid"]
+        st.dataframe(gdf.round(3))
+        st.success(f"Terbaik: C = {gbest['svc__C']}, gamma = {gbest['svc__gamma']}. Atur di sidebar, lalu latih ulang.")
 
 # ---- 4 Prediksi
 with t4:
