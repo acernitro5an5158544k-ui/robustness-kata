@@ -101,10 +101,27 @@ def crop_1s(x, mode="1 detik pertama"):
     return x / m if m > 0 else x
 
 
+def center_word(x, db=-30):
+    """Geser klip agar kata (daerah aktif menurut energi frame) berada di tengah jendela 1 detik."""
+    win, hop = 400, 160
+    fr = np.lib.stride_tricks.sliding_window_view(x, win)[::hop]
+    e = np.sum(fr ** 2, axis=1) + 1e-12
+    act = np.where(e > e.max() * 10 ** (db / 10))[0]
+    if len(act) == 0:
+        return x
+    shift = len(x) // 2 - (act[0] * hop + act[-1] * hop + win) // 2
+    out = np.zeros_like(x)
+    if shift >= 0:
+        out[shift:] = x[:len(x) - shift]
+    else:
+        out[:len(x) + shift] = x[-shift:]
+    return out
+
+
 def read_wav(src):
-    """Baca WAV -> mono float 16 kHz, tepat 1 detik (potong/pad), ternormalisasi."""
+    """Baca WAV -> mono float 16 kHz, tepat 1 detik (potong/pad), ternormalisasi, kata di tengah."""
     x, info = _decode(src)
-    return crop_1s(x, "1 detik pertama"), info
+    return center_word(crop_1s(x, "1 detik pertama")), info
 
 
 def guess_label(name, known):
@@ -119,7 +136,7 @@ def load_own(items, mode):
     for name, b in items:
         try:
             x, info = _decode(b)
-            out.append({"nama": name, "x": crop_1s(x, mode), "durasi_s": info["durasi_s"], "sr_asli": info["sr_asli"]})
+            out.append({"nama": name, "x": center_word(crop_1s(x, mode)), "durasi_s": info["durasi_s"], "sr_asli": info["sr_asli"]})
         except Exception as e:
             out.append({"nama": name, "error": str(e)})
     return out
@@ -188,13 +205,36 @@ def mfcc(x, n_mfcc=13):
     return dct(M, type=2, axis=1, norm="ortho")[:, :n_mfcc]  # (frame, n_mfcc)
 
 
-def feat(x, n_mfcc=13):
+FEAT_MODES = ["Lanjutan (segmen waktu + delta)", "Dasar (mean + std)"]
+
+
+def feat_basic(x, n_mfcc=13):
+    """Dasar: mean + std tiap koefisien MFCC (26 dimensi). Urutan bunyi dalam kata hilang."""
     C = mfcc(x, n_mfcc)
     return np.concatenate([C.mean(0), C.std(0)])
 
 
-def feats(X, snr=None, kind=NOISES[0], seed=0):
-    return np.array([feat(add_noise(x, snr, kind, seed + i)) for i, x in enumerate(X)])
+def feat_adv(x, n_mfcc=13, n_seg=5):
+    """Lanjutan: MFCC dan delta-nya dirata-rata per segmen waktu pada 0,8 s bagian tengah (kata sudah
+    dipusatkan), ditambah std. Mempertahankan urutan bunyi (143 dimensi)."""
+    C = mfcc(x, n_mfcc)
+    D = np.gradient(C, axis=0)
+    seg = lambda M: np.stack([p.mean(0) for p in np.array_split(M[9:89], n_seg)]).ravel()
+    return np.concatenate([seg(C), seg(D), C.std(0)])
+
+
+def fmode():
+    return st.session_state.get("cfg", {}).get("fitur", MODE)
+
+
+def feat(x, mode=None):
+    mode = mode or fmode()
+    return feat_adv(x) if mode.startswith("Lanjutan") else feat_basic(x)
+
+
+def feats(X, snr=None, kind=NOISES[0], seed=0, mode=None):
+    mode = mode or fmode()
+    return np.array([feat(add_noise(x, snr, kind, seed + i), mode) for i, x in enumerate(X)])
 
 
 # ---------------------------------------------------------------- plot helper
@@ -232,6 +272,7 @@ with st.sidebar:
     crop_mode = st.radio("Jika file lebih dari 1 detik", ["1 detik paling keras", "1 detik pertama"],
                          help="Model dilatih dengan klip 1 detik. Pilih bagian yang diambil dari file panjang.")
     st.header("Model SVM")
+    MODE = st.selectbox("Fitur", FEAT_MODES, help="Lanjutan mempertahankan urutan bunyi dalam kata; Dasar hanya mean+std.")
     kernel = st.selectbox("Kernel", ["rbf", "linear", "poly"])
     C = st.select_slider("C", [0.1, 1, 10, 100], 10)
     gamma = st.select_slider("gamma", ["scale", 0.001, 0.01, 0.1], "scale")
@@ -325,15 +366,15 @@ with t3:
             Xtr = np.vstack([Xtr, np.array([o["x"] for o in own_lab])])
             ytr = np.concatenate([ytr, np.array([o["label"] for o in own_lab])])
         with st.spinner("Ekstraksi fitur & training..."):
-            F, L = feats(Xtr), ytr
+            F, L = feats(Xtr, mode=MODE), ytr
             if multi:
                 for s in (20, 10, 5):
-                    F = np.vstack([F, feats(Xtr, s, NOISES[0], 100 + s)]); L = np.concatenate([L, ytr])
+                    F = np.vstack([F, feats(Xtr, s, NOISES[0], 100 + s, mode=MODE)]); L = np.concatenate([L, ytr])
             model = build_model().fit(F, L)
-            acc = accuracy_score(yte, model.predict(feats(Xte)))
+            acc = accuracy_score(yte, model.predict(feats(Xte, mode=MODE)))
         st.session_state.update(model=model, Xte=Xte, yte=yte, classes=sorted(set(ytr)),
-                                cfg=dict(kernel=kernel, C=C, gamma=gamma, multi=multi, n=len(X), sampel_unggahan_dilatih=int(own_train)))
-        log_hist(aksi="latih", detail=f"{kernel}, C={C}, gamma={gamma}, multi={multi}", akurasi=round(acc, 4))
+                                cfg=dict(fitur=MODE, kernel=kernel, C=C, gamma=gamma, multi=multi, n=len(X), sampel_unggahan_dilatih=int(own_train)))
+        log_hist(aksi="latih", detail=f"{MODE}, {kernel}, C={C}, gamma={gamma}, multi={multi}", akurasi=round(acc, 4))
     if "model" in st.session_state:
         m, Xte, yte = st.session_state.model, st.session_state.Xte, st.session_state.yte
         pr = m.predict(feats(Xte))
@@ -342,12 +383,27 @@ with t3:
     st.subheader("Perbandingan model/parameter (data bersih)")
     if st.button("Jalankan perbandingan kernel x C"):
         Xtr, Xte2, ytr, yte2 = train_test_split(X, y, test_size=test_size, stratify=y, random_state=42)
-        Ftr, Fte = feats(Xtr), feats(Xte2)
+        Ftr, Fte = feats(Xtr, mode=MODE), feats(Xte2, mode=MODE)
         rows = [{"kernel": k, "C": c, "akurasi": accuracy_score(yte2, make_pipeline(StandardScaler(), SVC(kernel=k, C=c)).fit(Ftr, ytr).predict(Fte))}
                 for k in ("linear", "rbf", "poly") for c in (1, 10, 100)]
         df = pd.DataFrame(rows); st.session_state["cmp"] = df
     if "cmp" in st.session_state:
         st.dataframe(st.session_state["cmp"].pivot(index="kernel", columns="C", values="akurasi").round(3))
+
+    st.subheader("Perbandingan fitur dasar vs lanjutan (noise white)")
+    if st.button("Bandingkan fitur"):
+        Xtr, Xte2, ytr, yte2 = train_test_split(X, y, test_size=test_size, stratify=y, random_state=42)
+        rows = []
+        with st.spinner("Menghitung fitur & melatih dua model..."):
+            for fm in FEAT_MODES:
+                mf = make_pipeline(StandardScaler(), SVC(kernel=kernel, C=C, gamma=gamma)).fit(feats(Xtr, mode=fm), ytr)
+                row = {"fitur": fm}
+                for s_ in (None, 20, 10, 0):
+                    row["bersih" if s_ is None else f"SNR {s_} dB"] = accuracy_score(yte2, mf.predict(feats(Xte2, s_, NOISES[0], 7, mode=fm)))
+                rows.append(row)
+        st.session_state["cmpf"] = pd.DataFrame(rows)
+    if "cmpf" in st.session_state:
+        st.dataframe(st.session_state["cmpf"].set_index("fitur").round(3))
 
 # ---- 4 Prediksi
 with t4:
@@ -451,9 +507,11 @@ with t6:
         rep = ["# Laporan Robustness Pengenal Kata", f"Tanggal: {datetime.datetime.now():%Y-%m-%d %H:%M}",
                f"\n## Konfigurasi\n{cfg}\nKelas: {', '.join(st.session_state.classes)}",
                "\n## Metode\nSampling 16 kHz; pre-emphasis; framing + Hamming; FFT; filterbank mel (26); log; DCT-II -> 13 MFCC; "
-               "fitur = mean+std per koefisien (26 dim); SVM; noise dengan SNR = 10 log10(Ps/Pn)."]
+               f"fitur = {cfg.get('fitur', 'Dasar')}; kata dipusatkan di jendela 1 s; SVM; noise dengan SNR = 10 log10(Ps/Pn)."]
         if "cmp" in st.session_state:
             rep.append("\n## Perbandingan kernel x C\n" + st.session_state["cmp"].to_markdown(index=False))
+        if "cmpf" in st.session_state:
+            rep.append("\n## Perbandingan fitur dasar vs lanjutan\n" + st.session_state["cmpf"].to_markdown(index=False))
         if "rob" in st.session_state:
             rep.append("\n## Akurasi vs SNR\n" + st.session_state.rob.pivot(index="SNR", columns="noise", values="akurasi").round(3).to_markdown())
         rep.append("\n## Catatan\nPrototipe indikatif, bukan sertifikasi alat. Hasil bergantung pada subset kelas dan jumlah data.")
